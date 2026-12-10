@@ -1,6 +1,7 @@
 // A small stand-in for the Java side of the game: JNIEnv/JavaVM tables, objects and
 // the Java methods the native code calls (com.gamevil.nexus2.Natives, NexusFont, ...).
 #include "z4.h"
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -131,14 +132,55 @@ static char *save_path(const char *key) {
     for (char *c = buf + strlen(g_save_dir) + 1; *c; c++) if (*c == '/') *c = '_';
     return buf;
 }
-static int file_size(const char *key) { struct stat st; return stat(save_path(key), &st) ? 0 : (int)st.st_size; }
-static jobj *load_file(const char *key) {
-    FILE *f = fopen(save_path(key), "rb");
-    if (!f) return NULL;
+static uint32_t crc32(const uint8_t *d, size_t n);
+static int read_all(const char *path, uint8_t **out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    jobj *o = new_bytes(NULL, n);
-    if (fread(o->data, 1, n, f) != (size_t)n) o = NULL;
+    uint8_t *d = malloc(n ? n : 1);
+    if (fread(d, 1, n, f) != (size_t)n) { free(d); fclose(f); return -1; }
+    fclose(f); *out = d; return (int)n;
+}
+// Each save has a "<file>.crc" with its length and CRC32, and the version before it stays as "<file>.bak".
+// A file that no longer matches its .crc (cut off by switching the device off, say) is replaced by the backup.
+static int crc_ok(const char *path, const uint8_t *d, int n) {
+    char cp[1100]; snprintf(cp, sizeof cp, "%s.crc", path);
+    FILE *f = fopen(cp, "r");
+    if (!f) return 1;   // saves from older builds have no .crc
+    int len = -1; unsigned c = 0; int ok = fscanf(f, "%d %x", &len, &c) == 2;
     fclose(f);
+    return !ok || (len == n && c == crc32(d, n));
+}
+static int save_slot(const char *key) { int n; char c; return sscanf(key, "Save%d.da%c", &n, &c) == 2 && c == 't' ? n : -1; }
+static int intact(const char *path) { uint8_t *d; int n = read_all(path, &d); if (n < 0) return 0; int ok = crc_ok(path, d, n); free(d); return ok; }
+// The game only accepts a SaveN.dat together with the option.sav written right after it, so the backup is a pair:
+// SaveN.dat.bak and option.sav.bakN. A damaged SaveN.dat switches both files to the backup pair.
+static int backup_slot(void) {
+    char p[1100], b[1100], o[1100];
+    for (int i = 0; i < 10; i++) {
+        snprintf(p, sizeof p, "%s/Save%d.dat", g_save_dir, i);
+        snprintf(b, sizeof b, "%s.bak", p); snprintf(o, sizeof o, "%s/option.sav.bak%d", g_save_dir, i);
+        if (access(p, F_OK) == 0 && !intact(p) && intact(b) && intact(o)) return i;
+    }
+    return -1;
+}
+static int load_checked(const char *key, uint8_t **out) {
+    char p[1100]; snprintf(p, sizeof p, "%s", save_path(key));
+    int slot = save_slot(key), bs = backup_slot();
+    if (bs >= 0 && (slot == bs || !strcmp(key, "option.sav"))) {
+        char b[1100];
+        if (slot >= 0) snprintf(b, sizeof b, "%s.bak", p); else snprintf(b, sizeof b, "%s.bak%d", p, bs);
+        LOGF("save: Save%d.dat is damaged, using the backup for %s", bs, key);
+        return read_all(b, out);
+    }
+    return read_all(p, out);
+}
+static int file_size(const char *key) { uint8_t *d; int n = load_checked(key, &d); if (n < 0) return 0; free(d); return n; }
+static jobj *load_file(const char *key) {
+    uint8_t *d; int n = load_checked(key, &d);
+    if (n < 0) return NULL;
+    jobj *o = new_bytes(NULL, n);
+    memcpy(o->data, d, n); free(d);
     return o;
 }
 static uint32_t crc32(const uint8_t *d, size_t n) {
@@ -150,16 +192,53 @@ static uint32_t crc32(const uint8_t *d, size_t n) {
 #define SAVELOG(...) do { LOGF(__VA_ARGS__); char lp_[1100]; snprintf(lp_, sizeof lp_, "%s/save_log.txt", g_save_dir); \
     FILE *lf_ = fopen(lp_, "a"); if (lf_) { time_t t_ = time(NULL); char ts_[32]; strftime(ts_, sizeof ts_, "%m-%d %H:%M:%S ", localtime(&t_)); \
     fputs(ts_, lf_); fprintf(lf_, __VA_ARGS__); fputc('\n', lf_); fclose(lf_); } } while (0)
+static int write_synced(const char *path, const void *d, size_t n) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return 0;
+    size_t done = 0;
+    while (done < n) { ssize_t w = write(fd, (const char *)d + done, n - done); if (w <= 0) break; done += w; }
+    int ok = done == n && fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+}
+static void sync_dir(void) { int fd = open(g_save_dir, O_RDONLY | O_DIRECTORY); if (fd >= 0) { fsync(fd); close(fd); } }
 static int save_file(const char *key, jobj *b) {
     if (!b) return 0;
-    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", save_path(key));
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return 0;
-    size_t ok = fwrite(b->data, 1, b->len, f);
-    fclose(f);
-    if (ok != (size_t)b->len) return 0;
-    rename(tmp, save_path(key));
-    sync();
+    char p[1100], tmp[1100], cp[1100], bak[1100];
+    snprintf(p, sizeof p, "%s", save_path(key));
+    snprintf(tmp, sizeof tmp, "%s.tmp", p); snprintf(cp, sizeof cp, "%s.crc", p);
+    snprintf(bak, sizeof bak, "%s.bak", p);
+    uint32_t c = crc32(b->data, b->len);
+    int ok = 0;
+    for (int tries = 0; tries < 3 && !ok; tries++) {   // write, then read back and compare
+        uint8_t *r; int n;
+        if (write_synced(tmp, b->data, b->len) && (n = read_all(tmp, &r)) >= 0) {
+            ok = n == b->len && !memcmp(r, b->data, n);
+            free(r);
+        }
+        if (!ok) LOGF("save: %s read back wrong (try %d)", key, tries + 1);
+    }
+    if (!ok) { unlink(tmp); return 0; }
+    int slot = save_slot(key);
+    if (slot >= 0 && intact(p)) {   // keep the current SaveN.dat and its option.sav as the backup pair
+        char o[1100], ob[1100], x[1100], y[1100];
+        snprintf(o, sizeof o, "%s/option.sav", g_save_dir); snprintf(ob, sizeof ob, "%s.bak%d", o, slot);
+        uint8_t *d; int n = read_all(o, &d);
+        if (n >= 0 && crc_ok(o, d, n)) {
+            char line[32]; snprintf(line, sizeof line, "%d %08x\n", n, crc32(d, n));
+            snprintf(x, sizeof x, "%s.crc", ob);
+            if (write_synced(ob, d, n) && write_synced(x, line, strlen(line))) {
+                rename(p, bak);
+                snprintf(x, sizeof x, "%s.crc", p); snprintf(y, sizeof y, "%s.bak.crc", p);
+                if (rename(x, y)) unlink(y);
+            }
+        }
+        if (n >= 0) free(d);
+    }
+    rename(tmp, p);
+    char line[32]; snprintf(line, sizeof line, "%d %08x\n", (int)b->len, c);
+    snprintf(tmp, sizeof tmp, "%s.crc.tmp", p);
+    if (write_synced(tmp, line, strlen(line))) rename(tmp, cp);
+    sync_dir();
     return b->len;
 }
 
@@ -355,8 +434,14 @@ static jvalue call_java(jmeth *m, jobj *self, jvalue *a) {
         SAVELOG("save: write %s = %d crc %08x", utf8(a[0].l), r.i, o ? crc32(o->data, o->len) : 0); }
     // The game deletes a save it finds damaged: keep it as <name>.bad so it can still be looked at.
     else if (!strcmp(n, "deleteFile")) {
-        char bad[1100]; snprintf(bad, sizeof bad, "%s.bad", save_path(utf8(a[0].l)));
-        rename(save_path(utf8(a[0].l)), bad); SAVELOG("save: delete %s", utf8(a[0].l));
+        char p[1100], x[1100]; snprintf(p, sizeof p, "%s", save_path(utf8(a[0].l)));
+        snprintf(x, sizeof x, "%s.bad", p); rename(p, x);
+        snprintf(x, sizeof x, "%s.crc", p); unlink(x);
+        snprintf(x, sizeof x, "%s.bak", p); unlink(x);   // a deleted save must not come back as backup
+        snprintf(x, sizeof x, "%s.bak.crc", p); unlink(x);
+        int sl = save_slot(utf8(a[0].l));
+        if (sl >= 0) { snprintf(x, sizeof x, "%s/option.sav.bak%d", g_save_dir, sl); unlink(x); strcat(x, ".crc"); unlink(x); }
+        sync_dir(); SAVELOG("save: delete %s", utf8(a[0].l));
     }
     // The app's files dir: at start the game moves saves of older versions found there into the
     // SharedPreferences store (saveFile) and deletes them, so it must not be the save dir itself.

@@ -101,7 +101,7 @@ static void set_map(const char *b, const char *a) {
 static void read_controls(void) {
     static const char *def[][2] = { { "up", "up" }, { "down", "down" }, { "left", "left" }, { "right", "right" },
         { "a", "attack" }, { "b", "back" }, { "x", "slot7" }, { "y", "slot9" }, { "l1", "slot1" }, { "r1", "slot3" },
-        { "l2", "shop" }, { "r2", "swap" }, { "start", "menu" }, { "select", "save" }, { "l3", "controls" } };
+        { "l2", "controls" }, { "r2", "swap" }, { "start", "menu" }, { "select", "save" }, { "l3", "shop" } };
     for (size_t i = 0; i < sizeof def / sizeof def[0]; i++) set_map(def[i][0], def[i][1]);
     FILE *f = fopen("controls.txt", "r");
     if (!f) return;
