@@ -145,7 +145,7 @@ static void text(const char *utf8, float x, float y, float size, uint32_t argb, 
 #define ACT_COLOR 0xffffffff
 #define SEP_COLOR 0xff82807a
 #define LINE_TINT 0xffffff
-#define BG_COLOR 0xf40c0e0c   // slightly see-through over the game (launcher: opaque)
+#define BG_COLOR 0xb40c0e0c   // see-through over the game (launcher: opaque)
 static float width(const char *utf8, float size) {
     uint16_t u[96]; int n = 0;
     for (const unsigned char *p = (const unsigned char *)utf8; *p && n < 96; p++)
