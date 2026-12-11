@@ -400,6 +400,18 @@ static void launcher(SDL_Renderer *ren, SDL_Texture *over) {
     }
 }
 
+// Wider displays (720x480) show the 640x480 controls screen in the middle; dim the strips beside it the same way,
+// so the game behind is darkened evenly across the whole display.
+static void dim_outside(SDL_Renderer *ren) {
+    int ww, wh; SDL_GetRendererOutputSize(ren, &ww, &wh);
+    SDL_Rect r[4] = { { 0, 0, sdst.x, wh }, { sdst.x + sdst.w, 0, ww - sdst.x - sdst.w, wh },
+                      { sdst.x, 0, sdst.w, sdst.y }, { sdst.x, sdst.y + sdst.h, sdst.w, wh - sdst.y - sdst.h } };
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, BG_COLOR >> 16 & 0xff, BG_COLOR >> 8 & 0xff, BG_COLOR & 0xff, BG_COLOR >> 24);
+    for (int i = 0; i < 4; i++) if (r[i].w > 0 && r[i].h > 0) SDL_RenderFillRect(ren, &r[i]);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+}
+
 // Letterbox rectangles for the game picture and the controls/launcher screen, from the current output size.
 static void layout(SDL_Renderer *ren) {
     int ww, wh; SDL_GetRendererOutputSize(ren, &ww, &wh);
@@ -576,7 +588,7 @@ int main(int argc, char **argv) {
         double up_ms = (SDL_GetPerformanceCounter() - t_game) * 1000 / freq;
         SDL_RenderClear(ren);
         SDL_RenderCopy(ren, tex, NULL, &dst);
-        if (screen_on) SDL_RenderCopy(ren, over, NULL, &sdst);
+        if (screen_on) { dim_outside(ren); SDL_RenderCopy(ren, over, NULL, &sdst); }
         double work = (SDL_GetPerformanceCounter() - t0) * 1000 / freq;
         SDL_RenderPresent(ren);
         Uint64 t1 = SDL_GetPerformanceCounter();
